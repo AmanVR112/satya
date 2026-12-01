@@ -11,7 +11,13 @@ android {
         applicationId = "com.amanvr112.satya"
         minSdk = 26
         targetSdk = 36
+        val apiUrl = providers.gradleProperty("satyaApiUrl").orElse("").get()
+        require(apiUrl.isEmpty() || apiUrl.matches(Regex("""https?://[a-zA-Z0-9./:_-]+/"""))) { "satyaApiUrl must be an HTTP(S) base URL ending in /" }
+        buildConfigField("String", "API_BASE_URL", "\"$apiUrl\"")
         versionCode = 1
+        val googleClientId = providers.gradleProperty("satyaGoogleWebClientId").orElse("").get()
+        require(googleClientId.isEmpty() || googleClientId.matches(Regex("""[A-Za-z0-9-]+\.apps\.googleusercontent\.com""")))
+        buildConfigField("String", "GOOGLE_WEB_CLIENT_ID", "\"$googleClientId\"")
         versionName = "1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -31,11 +37,15 @@ android {
         targetCompatibility = JavaVersion.VERSION_11
     }
     buildFeatures {
+        buildConfig = true
         compose = true
     }
 }
 
 dependencies {
+    implementation("androidx.credentials:credentials:1.5.0")
+    implementation("androidx.credentials:credentials-play-services-auth:1.5.0")
+    implementation("com.google.android.libraries.identity.googleid:googleid:1.1.1")
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.activity.compose)

@@ -37,7 +37,8 @@ Ignore unrelated events, entities, dates, or topics.
 
     async searchClaim(
         claimId: string,
-        claim: string
+        claim: string,
+        options: { quick?: boolean; signal?: AbortSignal } = {}
     ): Promise<ResearchResult> {
         const apiKey = process.env.TAVILY_API_KEY;
 
@@ -45,7 +46,22 @@ Ignore unrelated events, entities, dates, or topics.
             throw new Error("TAVILY_API_KEY is not configured");
         }
 
-        const verificationQuery = this.buildVerificationQuery(claim);
+        if (process.env.SATYA_FREE_DEMO === "1") {
+            const usage = await fetch("https://api.tavily.com/usage", {
+                headers: { Authorization: `Bearer ${apiKey}` },
+                signal: options.signal,
+            });
+            if (!usage.ok) throw new Error("Unable to check the free search allowance");
+            const { account } = await usage.json();
+            // Leave a reserve for delayed usage reporting and the owner's own checks.
+            if (account?.current_plan !== "Researcher" || account.paygo_usage !== 0 ||
+                !Number.isInteger(account.plan_usage) || !Number.isInteger(account.plan_limit) ||
+                account.plan_usage + 50 >= Math.min(account.plan_limit, 1000)) {
+                throw new Error("Free demo search allowance unavailable");
+            }
+        }
+
+        const verificationQuery = options.quick ? claim : this.buildVerificationQuery(claim);
 
         console.log("\n=== TAVILY SEARCH ===");
         console.log("Original claim:", claim);
@@ -53,15 +69,18 @@ Ignore unrelated events, entities, dates, or topics.
 
         const response = await fetch(this.tavilyUrl, {
             method: "POST",
+            signal: options.signal,
             headers: {
                 "Content-Type": "application/json",
                 Authorization: `Bearer ${apiKey}`,
             },
             body: JSON.stringify({
                 query: verificationQuery,
-                search_depth: "advanced",
+                search_depth: options.quick ? "fast" : "advanced",
+                chunks_per_source: options.quick ? 1 : 3,
+                include_published_date: true,
                 include_answer: false,
-                max_results: 8,
+                max_results: options.quick ? 3 : 8,
             }),
         });
 

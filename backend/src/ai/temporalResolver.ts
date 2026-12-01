@@ -33,7 +33,7 @@ class TemporalResolver {
         "http://localhost:11434/api/chat";
 
     private readonly model = "qwen3.5:4b";
-    private normalizeTemporalResolution(
+    normalizeTemporalResolution(
         resolution: TemporalResolution,
         evidence: string
     ): TemporalResolution {

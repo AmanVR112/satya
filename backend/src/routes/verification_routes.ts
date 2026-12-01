@@ -358,6 +358,9 @@ router.post("/", async (req, res) => {
       error
     );
 
+    if (error instanceof Error && error.name === "TimeoutError") {
+      return res.status(504).json({ message: "The local model could not finish extracting claims in time." });
+    }
     return res.status(500).json({
       message: "Verification failed",
     });

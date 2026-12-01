@@ -1,10 +1,6 @@
 import prisma from "../lib/prisma";
 import { aiService } from "../ai/ai.service";
-import { claimDecomposer } from "../ai/claimDecomposer";
-import { evidenceAttributeExtractor } from "../ai/evidenceAttributeExtractor";
-import { evidenceAnalyzer } from "../ai/evidenceAnalyzer";
-import { claimCoverageAnalyzer } from "../ai/claimCoverageAnalyzer";
-import { temporalResolver } from "../ai/temporalResolver";
+import { analyzeSources } from "../ai/batchEvidenceAnalyzer";
 
 import { researchService } from "../research/research.service";
 
@@ -88,13 +84,13 @@ class VerificationService {
             return evidence;
         });
     }
-    async verifyText(text: string) {
+    async verifyText(text: string, signal = AbortSignal.timeout(90_000)) {
         /*
          * STEP 1
          * Extract claims from the input text.
          */
         const extractedClaims =
-            await aiService.extractClaims(text);
+            await aiService.extractClaims(text, signal);
 
         /*
          * STEP 2
@@ -149,309 +145,170 @@ class VerificationService {
                 continue;
             }
 
-            /*
-             * STEP 4
-             * Decompose the claim into structured
-             * attributes.
-             */
-            const claimAttributes =
-                await claimDecomposer.decomposeClaim(
-                    claim.claim
-                );
+            try {
+                signal.throwIfAborted();
+                const attributes = extractedClaims.find(c => c.claim === claim.claim)?.attributes;
+                const attribute = (key: Exclude<keyof NonNullable<typeof attributes>, "conditions">) =>
+                    typeof attributes?.[key] === "string" ? attributes[key] : null;
+                const claimAttributes = {
+                    subject: attribute("subject"), action: attribute("action"), object: attribute("object"),
+                    amount: attribute("amount"), location: attribute("location"), population: attribute("population"),
+                    date: attribute("date"), status: attribute("status"),
+                    conditions: Array.isArray(attributes?.conditions) ? attributes.conditions.filter(c => typeof c === "string") : [],
+                };
+                const research = await researchService.searchClaim(claim.id, claim.claim, { quick: true, signal });
+                const judgments = await analyzeSources(claim.claim, research.evidence, signal);
+                const evidenceAnalyses = [];
+                for (const [index, evidence] of research.evidence.entries()) {
+                    const { analysis, coverage, temporal } = judgments[index];
 
-            /*
-             * STEP 5
-             * Search the web using Tavily.
-             */
-            const research =
-                await researchService.searchClaim(
-                    claim.id,
-                    claim.claim
-                );
+                    let normalizedAnalysis = analysis;
 
-            /*
-             * STEP 6
-             * Analyze every retrieved evidence item.
-             *
-             * Each evidence item now receives TWO
-             * separate analyses:
-             *
-             * 1. Evidence relationship
-             *    SUPPORTS / CONTRADICTS /
-             *    CONTEXT_ONLY / IRRELEVANT
-             *
-             * 2. Claim coverage
-             *    FULL / PARTIAL / NONE
-             */
-            const evidenceAnalyses = [];
+                    if (
+                        analysis.relation === "CONTRADICTS" &&
+                        (
+                            temporal.state === "PLANNED" ||
+                            temporal.state === "SCHEDULED" ||
+                            temporal.state === "EXPECTED"
+                        ) &&
+                        temporal.changesClaimState === false
+                    ) {
+                        normalizedAnalysis = {
+                            ...analysis,
+                            relation: "CONTEXT_ONLY",
+                            directness: "NONE",
+                            explanation:
+                                "The evidence describes a planned, scheduled, or expected event without explicitly changing the claim state, so it cannot be treated as a contradiction.",
+                        };
+                    }
 
-            for (const evidence of research.evidence) {
-                /*
-                 * Extract structured attributes from
-                 * the evidence.
-                 *
-                 * This is currently retained for
-                 * diagnostic purposes.
-                 */
-                await evidenceAttributeExtractor.extractAttributes(
-                    evidence.excerpt
-                );
+                    let normalizedCoverage = coverage;
 
-                /*
-                 * Determine how the evidence relates
-                 * to the claim.
-                 */
-                const analysis =
-                    await evidenceAnalyzer.analyze(
-                        claim.claim,
-                        evidence.excerpt
+                    if (
+                        coverage.coverage === "FULL" &&
+                        (
+                            temporal.state === "PLANNED" ||
+                            temporal.state === "SCHEDULED" ||
+                            temporal.state === "EXPECTED"
+                        ) &&
+                        temporal.changesClaimState === false
+                    ) {
+                        normalizedCoverage = {
+                            ...coverage,
+                            coverage: "PARTIAL",
+                            unsupportedParts: [
+                                ...coverage.unsupportedParts,
+                                "future/planned status is not yet established",
+                            ],
+                            explanation:
+                                `${coverage.explanation} However, the evidence describes the event as planned, scheduled, or expected rather than establishing the future state as confirmed.`,
+                        };
+                    }
+                    if (
+                        normalizedCoverage.coverage === "FULL" &&
+                        normalizedCoverage.supportedParts.length > 0 &&
+                        (
+                            normalizedAnalysis.relation === "IRRELEVANT" ||
+                            normalizedAnalysis.relation === "CONTEXT_ONLY"
+                        )
+                    ) {
+                        normalizedAnalysis = {
+                            ...normalizedAnalysis,
+                            relation: "SUPPORTS",
+                            directness: "DIRECT",
+                            explanation:
+                                `${normalizedAnalysis.explanation} ` +
+                                `The coverage analysis explicitly establishes the complete claim, so the evidence is treated as supporting evidence.`,
+                        };
+                    }
+
+                    // Guard 1: prevent self-contradictory contradiction classifications.
+                    if (
+                        normalizedAnalysis.relation === "CONTRADICTS" &&
+                        normalizedCoverage.coverage === "NONE" &&
+                        /not contradicted|does not contradict|no contradiction/i.test(
+                            normalizedAnalysis.explanation
+                        )
+                    ) {
+                        normalizedAnalysis = {
+                            ...normalizedAnalysis,
+                            relation: "CONTEXT_ONLY",
+                            directness: "NONE",
+                            explanation:
+                                `${normalizedAnalysis.explanation} ` +
+                                `The analysis explicitly states that the evidence does not contradict the claim, so the contradiction classification was normalized to contextual evidence.`,
+                        };
+                    }
+                    evidenceAnalyses.push({
+                        ...normalizedAnalysis,
+
+                        coverage: normalizedCoverage.coverage,
+
+                        supportedParts:
+                            normalizedCoverage.supportedParts,
+
+                        unsupportedParts:
+                            normalizedCoverage.unsupportedParts,
+
+                        coverageExplanation:
+                            normalizedCoverage.explanation,
+
+                        temporalState:
+                            temporal.state,
+
+                        temporalChangesClaimState:
+                            temporal.changesClaimState,
+
+                        temporalExplanation:
+                            temporal.explanation,
+
+                        publishedAt:
+                            evidence.source.publishedAt,
+                    });
+                }
+                const temporallyResolvedEvidence =
+                    this.resolveTemporalConflicts(
+                        evidenceAnalyses
                     );
 
-                /*
-                 * Determine how much of the COMPLETE
-                 * claim the evidence actually establishes.
-                 */
-                const coverage =
-                    await claimCoverageAnalyzer.analyze(
-                        claim.claim,
-                        claimAttributes,
-                        evidence.excerpt
+                const aggregatedEvidence =
+                    evidenceAggregator.aggregate(
+                        temporallyResolvedEvidence
                     );
+                const assessment =
+                    assessmentEngine.assess({
+                        evidence: aggregatedEvidence,
+                        comparisons: [],
+                    });
+                results.push({
+                    claimId: claim.id,
+                    claim: claim.claim,
+                    claimType: claim.claimType,
 
-                /*
-                 * Determine the temporal state described
-                 * by this evidence and whether it explicitly
-                 * changes the state of the claim.
-                 */
+                    claimAttributes,
 
-                const temporal =
-                    await temporalResolver.resolve(
-                        claim.claim,
-                        evidence.excerpt,
-                        evidence.source.publishedAt
-                    );
+                    research,
 
-                /*
-* Deterministic temporal safety guard.
-*
-* If the evidence describes a planned/scheduled/expected
-* event and does not explicitly change the claim state,
-* it must not be treated as a contradiction.
-*
-* The LLM evidence analyzer can otherwise incorrectly use
-* nearby dates or future plans as contradictions.
-*/
-                let normalizedAnalysis = analysis;
+                    evidenceAnalyses,
 
-                if (
-                    analysis.relation === "CONTRADICTS" &&
-                    (
-                        temporal.state === "PLANNED" ||
-                        temporal.state === "SCHEDULED" ||
-                        temporal.state === "EXPECTED"
-                    ) &&
-                    temporal.changesClaimState === false
-                ) {
-                    normalizedAnalysis = {
-                        ...analysis,
-                        relation: "CONTEXT_ONLY",
-                        directness: "NONE",
-                        explanation:
-                            "The evidence describes a planned, scheduled, or expected event without explicitly changing the claim state, so it cannot be treated as a contradiction.",
-                    };
-                }
+                    comparisons: [],
 
-                let normalizedCoverage = coverage;
+                    aggregatedEvidence,
 
-                if (
-                    coverage.coverage === "FULL" &&
-                    (
-                        temporal.state === "PLANNED" ||
-                        temporal.state === "SCHEDULED" ||
-                        temporal.state === "EXPECTED"
-                    ) &&
-                    temporal.changesClaimState === false
-                ) {
-                    normalizedCoverage = {
-                        ...coverage,
-                        coverage: "PARTIAL",
-                        unsupportedParts: [
-                            ...coverage.unsupportedParts,
-                            "future/planned status is not yet established",
-                        ],
-                        explanation:
-                            `${coverage.explanation} However, the evidence describes the event as planned, scheduled, or expected rather than establishing the future state as confirmed.`,
-                    };
-                }
+                    assessment,
 
-                /*
- * Deterministic relationship/coverage consistency guard.
- *
- * Coverage is an independent measure of how much of the claim
- * the evidence establishes.
- *
- * If the evidence explicitly establishes the complete claim,
- * it cannot simultaneously be IRRELEVANT.
- *
- * This protects against an LLM relationship-classification error
- * overriding a clear FULL coverage result.
- */
-                if (
-                    normalizedCoverage.coverage === "FULL" &&
-                    normalizedCoverage.supportedParts.length > 0 &&
-                    (
-                        normalizedAnalysis.relation === "IRRELEVANT" ||
-                        normalizedAnalysis.relation === "CONTEXT_ONLY"
-                    )
-                ) {
-                    normalizedAnalysis = {
-                        ...normalizedAnalysis,
-                        relation: "SUPPORTS",
-                        directness: "DIRECT",
-                        explanation:
-                            `${normalizedAnalysis.explanation} ` +
-                            `The coverage analysis explicitly establishes the complete claim, so the evidence is treated as supporting evidence.`,
-                    };
-                }
-
-                /*
- * Deterministic evidence consistency guards.
- *
- * The LLM must not be allowed to:
- * 1. Mark evidence as CONTRADICTS when its own explanation says
- *    the claim is not contradicted.
- * 2. Mark explicit evidence as CONTEXT_ONLY/IRRELEVANT when the
- *    evidence directly states the claim.
- */
-
-                // Guard 1: prevent self-contradictory contradiction classifications.
-                if (
-                    normalizedAnalysis.relation === "CONTRADICTS" &&
-                    normalizedCoverage.coverage === "NONE" &&
-                    /not contradicted|does not contradict|no contradiction/i.test(
-                        normalizedAnalysis.explanation
-                    )
-                ) {
-                    normalizedAnalysis = {
-                        ...normalizedAnalysis,
-                        relation: "CONTEXT_ONLY",
-                        directness: "NONE",
-                        explanation:
-                            `${normalizedAnalysis.explanation} ` +
-                            `The analysis explicitly states that the evidence does not contradict the claim, so the contradiction classification was normalized to contextual evidence.`,
-                    };
-                }
-
-                // Guard 2: explicit evidence of the complete claim is support.
-                if (
-                    normalizedCoverage.coverage === "FULL" &&
-                    normalizedCoverage.supportedParts.length > 0 &&
-                    (
-                        normalizedAnalysis.relation === "IRRELEVANT" ||
-                        normalizedAnalysis.relation === "CONTEXT_ONLY"
-                    )
-                ) {
-                    normalizedAnalysis = {
-                        ...normalizedAnalysis,
-                        relation: "SUPPORTS",
-                        directness: "DIRECT",
-                        explanation:
-                            `${normalizedAnalysis.explanation} ` +
-                            `The coverage analysis explicitly establishes the complete claim, so the evidence is treated as supporting evidence.`,
-                    };
-                }
-
-                /*
-                 * Keep the relationship and coverage
-                 * together for this evidence item.
-                 */
-                evidenceAnalyses.push({
-                    ...normalizedAnalysis,
-
-                    coverage: normalizedCoverage.coverage,
-
-                    supportedParts:
-                        normalizedCoverage.supportedParts,
-
-                    unsupportedParts:
-                        normalizedCoverage.unsupportedParts,
-
-                    coverageExplanation:
-                        normalizedCoverage.explanation,
-
-                    temporalState:
-                        temporal.state,
-
-                    temporalChangesClaimState:
-                        temporal.changesClaimState,
-
-                    temporalExplanation:
-                        temporal.explanation,
-
-                    publishedAt:
-                        evidence.source.publishedAt,
+                    skipped: false,
+                });
+            } catch (error) {
+                if (!signal.aborted) throw error;
+                results.push({
+                    claimId: claim.id, claim: claim.claim, claimType: claim.claimType, skipped: false,
+                    assessment: {
+                        assessment: "UNVERIFIED",
+                        explanation: "Research did not finish within the check’s time limit. There is no completed assessment for this claim.",
+                    },
                 });
             }
-
-            /*
-             * STEP 7
-             * Aggregate evidence relations.
-             *
-             * The existing aggregator still works
-             * only with the evidence relationship data.
-             *
-             * We are intentionally NOT changing the
-             * assessment logic yet.
-             */
-            const temporallyResolvedEvidence =
-                this.resolveTemporalConflicts(
-                    evidenceAnalyses
-                );
-
-            const aggregatedEvidence =
-                evidenceAggregator.aggregate(
-                    temporallyResolvedEvidence
-                );
-
-            /*
-             * STEP 8
-             * Produce the final assessment.
-             *
-             * Coverage information is currently
-             * diagnostic only.
-             *
-             * We will update assessment logic after
-             * validating the integrated coverage results.
-             */
-            const assessment =
-                assessmentEngine.assess({
-                    evidence: aggregatedEvidence,
-                    comparisons: [],
-                });
-
-            /*
-             * STEP 9
-             * Store the result for this claim.
-             */
-            results.push({
-                claimId: claim.id,
-                claim: claim.claim,
-                claimType: claim.claimType,
-
-                claimAttributes,
-
-                research,
-
-                evidenceAnalyses,
-
-                comparisons: [],
-
-                aggregatedEvidence,
-
-                assessment,
-
-                skipped: false,
-            });
         }
 
         /*

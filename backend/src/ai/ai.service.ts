@@ -1,7 +1,7 @@
 import { ollamaClaimExtractor } from "./ollamaClaimExtractor";
 
 export const aiService = {
-  extractClaims: (text: string) => {
-    return ollamaClaimExtractor.extractClaims(text);
+  extractClaims: (text: string, signal?: AbortSignal) => {
+    return ollamaClaimExtractor.extractClaims(text, signal);
   },
 };

@@ -17,9 +17,10 @@ class OllamaClaimExtractor implements AIService {
     private readonly ollamaUrl = "http://localhost:11434/api/chat";
     private readonly model = "qwen3.5:4b";
 
-    async extractClaims(text: string): Promise<ExtractedClaim[]> {
+    async extractClaims(text: string, signal?: AbortSignal): Promise<ExtractedClaim[]> {
         const response = await fetch(this.ollamaUrl, {
             method: "POST",
+            signal,
             headers: {
                 "Content-Type": "application/json",
             },
@@ -41,7 +42,8 @@ Return ONLY valid JSON in this exact structure:
     {
       "claim": "string",
       "claimType": "FACTUAL",
-      "needsVerification": true
+      "needsVerification": true,
+      "attributes": { "subject": "...", "action": "...", "object": "..." }
     }
   ]
 }
@@ -51,6 +53,10 @@ Allowed claimType values:
 - OPINION
 - QUESTION
 - OTHER
+
+For factual claims put only explicitly stated subject, action, object, amount,
+location, population, date, status (strings) and conditions (string array) in
+attributes. Omit absent attributes. Keep these values brief.
 
 CORE PRINCIPLE:
 
